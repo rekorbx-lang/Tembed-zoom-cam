@@ -20,12 +20,12 @@ struct Zoom50xView: View {
                             .resizable()
                             .scaledToFit()
                             .blur(radius: 6)
-                        
+
                         VStack(spacing: 14) {
                             ProgressView()
                                 .scaleEffect(1.5)
                                 .tint(.yellow)
-                            Text("ИИ восстанавливает детали 50x...")
+                            Text("ИИ гасит шимы и тянет детали...")
                                 .font(.headline)
                                 .foregroundStyle(.white)
                         }
@@ -45,7 +45,7 @@ struct Zoom50xView: View {
 
                 VStack {
                     HStack {
-                        Text(showOriginal ? "ОРИГИНАЛ (ДО ИИ)" : "AI SUPER ZOOM (\(String(format: "%.0fx", camera.zoom)))")
+                        Text(showOriginal ? "ОРИГИНАЛ (ДО ИИ)" : "AI DE-SHIM ZOOM (\(String(format: "%.0fx", camera.zoom)))")
                             .font(.caption.bold())
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
@@ -91,8 +91,8 @@ struct Zoom50xView: View {
             } else {
                 CameraPreview(session: camera.session)
                     .ignoresSafeArea()
-                    .onTapGesture { location in
-                        camera.focus(at: location)
+                    .onTapGesture {
+                        camera.focusCenter()
                     }
 
                 if camera.zoom >= 10 {
@@ -144,7 +144,7 @@ struct Zoom50xView: View {
                     .padding(.horizontal, 24)
 
                     Button {
-                        camera.capture()
+                        camera.captureBurst()
                     } label: {
                         ZStack {
                             Circle()
@@ -176,6 +176,10 @@ final class CameraZoomModel: NSObject, ObservableObject, AVCapturePhotoCaptureDe
     private var device: AVCaptureDevice?
     private let sessionQueue = DispatchQueue(label: "tembed.camera.queue")
 
+    private var burstTargetCount = 3
+    private var burstFrames: [UIImage] = []
+    private var isCapturingBurst = false
+
     override init() {
         super.init()
         configure()
@@ -206,7 +210,7 @@ final class CameraZoomModel: NSObject, ObservableObject, AVCapturePhotoCaptureDe
     func setZoom(_ factor: CGFloat) {
         let clamped = min(max(factor, 1.0), 50.0)
         DispatchQueue.main.async { self.zoom = clamped }
-        
+
         sessionQueue.async {
             guard let device = self.device else { return }
             let hwLimit = min(device.activeFormat.videoMaxZoomFactor, clamped)
@@ -218,7 +222,7 @@ final class CameraZoomModel: NSObject, ObservableObject, AVCapturePhotoCaptureDe
         }
     }
 
-    func focus(at point: CGPoint) {
+    func focusCenter() {
         sessionQueue.async {
             guard let device = self.device, device.isFocusPointOfInterestSupported else { return }
             do {
@@ -230,16 +234,26 @@ final class CameraZoomModel: NSObject, ObservableObject, AVCapturePhotoCaptureDe
         }
     }
 
-    func capture() {
-        let settings = AVCapturePhotoSettings()
-        settings.isHighResolutionPhotoEnabled = true
-        photoOutput.capturePhoto(with: settings, delegate: self)
+    func captureBurst() {
+        guard !isCapturingBurst else { return }
+        isCapturingBurst = true
+        burstFrames.removeAll()
+
+        sessionQueue.async {
+            for _ in 0..<self.burstTargetCount {
+                let settings = AVCapturePhotoSettings()
+                settings.isHighResolutionPhotoEnabled = true
+                self.photoOutput.capturePhoto(with: settings, delegate: self)
+            }
+        }
     }
 
     func reset() {
         rawCapturedImage = nil
         enhancedImage = nil
         isProcessingAI = false
+        isCapturingBurst = false
+        burstFrames.removeAll()
     }
 
     func saveToGallery() {
@@ -250,7 +264,10 @@ final class CameraZoomModel: NSObject, ObservableObject, AVCapturePhotoCaptureDe
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         guard error == nil,
               let data = photo.fileDataRepresentation(),
-              var img = UIImage(data: data) else { return }
+              var img = UIImage(data: data) else {
+            finishIfBurstComplete()
+            return
+        }
 
         img = fixOrientation(img)
 
@@ -272,14 +289,23 @@ final class CameraZoomModel: NSObject, ObservableObject, AVCapturePhotoCaptureDe
             }
         }
 
+        burstFrames.append(img)
+        finishIfBurstComplete()
+    }
+
+    private func finishIfBurstComplete() {
+        guard burstFrames.count >= burstTargetCount || !isCapturingBurst else { return }
+        let framesCopy = burstFrames
         let currentZoom = self.zoom
+        isCapturingBurst = false
+
         DispatchQueue.main.async {
-            self.rawCapturedImage = img
+            self.rawCapturedImage = framesCopy.first
             self.isProcessingAI = true
         }
 
         Task {
-            let processed = await AIEnhancer.shared.enhance(image: img, zoomLevel: currentZoom)
+            let processed = await AIEnhancer.shared.enhance(frames: framesCopy, zoomLevel: currentZoom)
             await MainActor.run {
                 self.enhancedImage = processed
                 self.isProcessingAI = false
