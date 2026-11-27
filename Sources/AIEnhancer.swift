@@ -6,7 +6,7 @@ final class AIEnhancer {
     static let shared = AIEnhancer()
     private let context = CIContext(options: [.useSoftwareRenderer: false])
 
-    // Опционально: укажи endpoint и ключ облачного апскейлера (например, Replicate / Fal.ai / HuggingFace)
+    // Опционально: укажи endpoint и ключ облачного апскейлера (например, Replicate / Fal.ai / HuggingFace).
     // Если оставить пустым "", работает многокадровое подавление шимов и GPU-реконструкция.
     private let cloudEndpointURL = ""
     private let cloudAPIKey = ""
@@ -24,7 +24,7 @@ final class AIEnhancer {
             return cloudImg
         }
 
-        return cleanedLocal
+        return cleanedLocal.cgImage != nil ? cleanedLocal : primary
     }
 
     // Склейка серии кадров убирает случайные полосы/шимы и сенсорный шум
@@ -40,7 +40,7 @@ final class AIEnhancer {
         var accumCI = baseCI.applyingFilter("CIColorMatrix", parameters: [
             "inputRVector": CIVector(x: CGFloat(weight), y: 0, z: 0, w: 0),
             "inputGVector": CIVector(x: 0, y: CGFloat(weight), z: 0, w: 0),
-            "inputBVector": CIVector(x: 0, y: 0, y: CGFloat(weight), w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(weight), w: 0),
             "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)
         ])
 
@@ -54,7 +54,7 @@ final class AIEnhancer {
                 .applyingFilter("CIColorMatrix", parameters: [
                     "inputRVector": CIVector(x: CGFloat(weight), y: 0, z: 0, w: 0),
                     "inputGVector": CIVector(x: 0, y: CGFloat(weight), z: 0, w: 0),
-                    "inputBVector": CIVector(x: 0, y: 0, y: CGFloat(weight), w: 0),
+                    "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(weight), w: 0),
                     "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0)
                 ])
 
@@ -83,7 +83,6 @@ final class AIEnhancer {
         if let median = CIFilter(name: "CIMedianFilter") {
             median.setValue(ci, forKey: kCIInputImageKey)
             if let out = median.outputImage {
-                // Подмешиваем медианный слой сильнее на высоком зуме, чтобы не съесть мелкие детали
                 let blendAmount = 0.25 + (0.45 * zoomRatio)
                 ci = blend(foreground: out, background: ci, alpha: blendAmount)
             }
@@ -108,7 +107,7 @@ final class AIEnhancer {
             if let out = lanczos.outputImage { ci = out }
         }
 
-        // 4. Мягкая резкость без усиления шимов (низкий radius и умеренный sharpness)
+        // 4. Мягкая резкость без усиления шимов
         let sharpen = CIFilter.sharpenLuminance()
         sharpen.inputImage = ci
         sharpen.sharpness = Float(0.35 + (0.45 * zoomRatio))
