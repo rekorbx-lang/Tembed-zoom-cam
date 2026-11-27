@@ -1,0 +1,31 @@
+name: TembedZoomCam
+options:
+  bundleIdPrefix: com.tembed
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  TembedZoomCam:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Tembed zoom cam
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        NSCameraUsageDescription: "Доступ к камере нужен для съёмки с 50x зумом и ИИ-улучшения."
+        NSPhotoLibraryAddUsageDescription: "Доступ нужен для сохранения готовых фото в галерею."
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tembed.zoomcam
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        CODE_SIGN_IDENTITY: ""
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGNING_ALLOWED: NO
