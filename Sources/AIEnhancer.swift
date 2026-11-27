@@ -5,96 +5,163 @@ import CoreImage.CIFilterBuiltins
 final class AIEnhancer {
     static let shared = AIEnhancer()
     private let context = CIContext(options: [.useSoftwareRenderer: false])
-    
-    // Опционально: вставь токен HuggingFace (hf_...) для облачной доработки.
-    // Без токена сразу работает локальный GPU-пайплайн очистки шума, апскейла и резкости.
-    private let huggingFaceToken = ""
 
-    func enhance(image: UIImage, zoomLevel: CGFloat) async -> UIImage {
-        let localEnhanced = await Task.detached(priority: .userInitiated) {
-            self.runLocalNeuralPipeline(on: image, zoomLevel: zoomLevel)
+    // Опционально: укажи endpoint и ключ облачного апскейлера (например, Replicate / Fal.ai / HuggingFace)
+    // Если оставить пустым "", работает многокадровое подавление шимов и GPU-реконструкция.
+    private let cloudEndpointURL = ""
+    private let cloudAPIKey = ""
+
+    func enhance(frames: [UIImage], zoomLevel: CGFloat) async -> UIImage {
+        guard let primary = frames.first else { return UIImage() }
+
+        let cleanedLocal = await Task.detached(priority: .userInitiated) {
+            let stacked = self.stackBurstFrames(frames)
+            return self.deShimAndReconstruct(image: stacked, zoomLevel: zoomLevel)
         }.value
-        
-        if !huggingFaceToken.isEmpty,
-           let cloudImage = await runCloudSuperResolution(on: localEnhanced) {
-            return cloudImage
+
+        if !cloudEndpointURL.isEmpty,
+           let cloudImg = await runCloudUpscale(image: cleanedLocal) {
+            return cloudImg
         }
-        
-        return localEnhanced
+
+        return cleanedLocal
     }
 
-    private func runLocalNeuralPipeline(on image: UIImage, zoomLevel: CGFloat) -> UIImage {
+    // Склейка серии кадров убирает случайные полосы/шимы и сенсорный шум
+    private func stackBurstFrames(_ frames: [UIImage]) -> UIImage {
+        guard frames.count > 1, let baseCG = frames[0].cgImage else {
+            return frames[0]
+        }
+
+        let baseCI = CIImage(cgImage: baseCG)
+        let extent = baseCI.extent
+        let weight = 1.0 / Double(frames.count)
+
+        var accumCI = baseCI.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: CGFloat(weight), y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: CGFloat(weight), z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, y: CGFloat(weight), w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)
+        ])
+
+        for frame in frames.dropFirst() {
+            guard let cg = frame.cgImage else { continue }
+            let layer = CIImage(cgImage: cg)
+                .transformed(by: CGAffineTransform(
+                    scaleX: extent.width / CGFloat(cg.width),
+                    y: extent.height / CGFloat(cg.height)
+                ))
+                .applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x: CGFloat(weight), y: 0, z: 0, w: 0),
+                    "inputGVector": CIVector(x: 0, y: CGFloat(weight), z: 0, w: 0),
+                    "inputBVector": CIVector(x: 0, y: 0, y: CGFloat(weight), w: 0),
+                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0)
+                ])
+
+            if let addFilter = CIFilter(name: "CIAdditionCompositing") {
+                addFilter.setValue(layer, forKey: kCIInputImageKey)
+                addFilter.setValue(accumCI, forKey: kCIInputBackgroundImageKey)
+                if let out = addFilter.outputImage {
+                    accumCI = out
+                }
+            }
+        }
+
+        guard let outCG = context.createCGImage(accumCI, from: extent) else {
+            return frames[0]
+        }
+        return UIImage(cgImage: outCG, scale: frames[0].scale, orientation: frames[0].imageOrientation)
+    }
+
+    // Подавление шимов/полос + плавный апскейл + контролируемая резкость
+    private func deShimAndReconstruct(image: UIImage, zoomLevel: CGFloat) -> UIImage {
         guard let cgImage = image.cgImage else { return image }
-        var currentCI = CIImage(cgImage: cgImage)
-        
-        let noiseFactor = min(max((zoomLevel - 1.0) / 49.0, 0.05), 1.0)
+        var ci = CIImage(cgImage: cgImage)
+        let zoomRatio = min(max((zoomLevel - 1.0) / 49.0, 0.0), 1.0)
+
+        // 1. Медианный фильтр гасит резкие шимы, битые пиксели и полосы без размазывания границ как у обычного blur
+        if let median = CIFilter(name: "CIMedianFilter") {
+            median.setValue(ci, forKey: kCIInputImageKey)
+            if let out = median.outputImage {
+                // Подмешиваем медианный слой сильнее на высоком зуме, чтобы не съесть мелкие детали
+                let blendAmount = 0.25 + (0.45 * zoomRatio)
+                ci = blend(foreground: out, background: ci, alpha: blendAmount)
+            }
+        }
+
+        // 2. Подавление шума и мерцания
         if let denoise = CIFilter(name: "CINoiseReduction") {
-            denoise.setValue(currentCI, forKey: kCIInputImageKey)
-            denoise.setValue(0.02 + (0.06 * noiseFactor), forKey: "inputNoiseLevel")
-            denoise.setValue(0.45, forKey: "inputSharpness")
-            if let out = denoise.outputImage { currentCI = out }
+            denoise.setValue(ci, forKey: kCIInputImageKey)
+            denoise.setValue(0.03 + (0.07 * zoomRatio), forKey: "inputNoiseLevel")
+            denoise.setValue(0.35, forKey: "inputSharpness")
+            if let out = denoise.outputImage { ci = out }
         }
-        
-        let extent = currentCI.extent
-        let maxSide = max(extent.width, extent.height)
-        if maxSide < 2048 {
-            let scaleFactor = 2048.0 / maxSide
+
+        // 3. Апскейл через Lanczos до 2048px
+        let maxSide = max(ci.extent.width, ci.extent.height)
+        if maxSide > 0, maxSide < 2048 {
+            let scale = 2048.0 / maxSide
             let lanczos = CIFilter.lanczosScaleTransform()
-            lanczos.inputImage = currentCI
-            lanczos.scale = Float(scaleFactor)
+            lanczos.inputImage = ci
+            lanczos.scale = Float(scale)
             lanczos.aspectRatio = 1.0
-            if let out = lanczos.outputImage { currentCI = out }
+            if let out = lanczos.outputImage { ci = out }
         }
-        
-        if let highlightShadow = CIFilter(name: "CIHighlightShadowAdjust") {
-            highlightShadow.setValue(currentCI, forKey: kCIInputImageKey)
-            highlightShadow.setValue(0.25, forKey: "inputShadowAmount")
-            highlightShadow.setValue(0.85, forKey: "inputHighlightAmount")
-            if let out = highlightShadow.outputImage { currentCI = out }
-        }
-        
+
+        // 4. Мягкая резкость без усиления шимов (низкий radius и умеренный sharpness)
         let sharpen = CIFilter.sharpenLuminance()
-        sharpen.inputImage = currentCI
-        sharpen.sharpness = Float(0.6 + (0.8 * noiseFactor))
-        sharpen.radius = 1.8
-        if let out = sharpen.outputImage { currentCI = out }
-        
-        let unsharp = CIFilter.unsharpMask()
-        unsharp.inputImage = currentCI
-        unsharp.radius = 1.2
-        unsharp.intensity = Float(0.45 + (0.4 * noiseFactor))
-        if let out = unsharp.outputImage { currentCI = out }
-        
-        let colorControls = CIFilter.colorControls()
-        colorControls.inputImage = currentCI
-        colorControls.contrast = 1.06
-        colorControls.saturation = 1.08
-        if let out = colorControls.outputImage { currentCI = out }
-        
-        guard let outputCG = context.createCGImage(currentCI, from: currentCI.extent) else {
+        sharpen.inputImage = ci
+        sharpen.sharpness = Float(0.35 + (0.45 * zoomRatio))
+        sharpen.radius = 1.1
+        if let out = sharpen.outputImage { ci = out }
+
+        // 5. Выравнивание теней и светов
+        if let hs = CIFilter(name: "CIHighlightShadowAdjust") {
+            hs.setValue(ci, forKey: kCIInputImageKey)
+            hs.setValue(0.2, forKey: "inputShadowAmount")
+            hs.setValue(0.85, forKey: "inputHighlightAmount")
+            if let out = hs.outputImage { ci = out }
+        }
+
+        guard let outCG = context.createCGImage(ci, from: ci.extent) else {
             return image
         }
-        return UIImage(cgImage: outputCG, scale: image.scale, orientation: image.imageOrientation)
+        return UIImage(cgImage: outCG, scale: image.scale, orientation: image.imageOrientation)
     }
 
-    private func runCloudSuperResolution(on image: UIImage) async -> UIImage? {
-        guard let jpegData = image.jpegData(compressionQuality: 0.9),
-              let url = URL(string: "https://api-inference.huggingface.co/models/caidas/swin2SR-classical-sr-x2-64") else {
+    private func blend(foreground: CIImage, background: CIImage, alpha: CGFloat) -> CIImage {
+        let clampedAlpha = min(max(alpha, 0.0), 1.0)
+        let alphaFilter = CIFilter.colorMatrix()
+        alphaFilter.inputImage = foreground
+        alphaFilter.aVector = CIVector(x: 0, y: 0, z: 0, w: clampedAlpha)
+        let fgWithAlpha = alphaFilter.outputImage ?? foreground
+
+        let over = CIFilter.sourceOverCompositing()
+        over.inputImage = fgWithAlpha
+        over.backgroundImage = background
+        return over.outputImage ?? background
+    }
+
+    private func runCloudUpscale(image: UIImage) async -> UIImage? {
+        guard let url = URL(string: cloudEndpointURL),
+              let jpegData = image.jpegData(compressionQuality: 0.9) else {
             return nil
         }
-        
+
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.setValue("Bearer \(huggingFaceToken)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 35
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        if !cloudAPIKey.isEmpty {
+            request.setValue("Bearer \(cloudAPIKey)", forHTTPHeaderField: "Authorization")
+        }
         request.httpBody = jpegData
-        request.timeoutInterval = 30
-        
+
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            if let http = response as? HTTPURLResponse, http.statusCode == 200,
-               let enhanced = UIImage(data: data) {
-                return enhanced
+            if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+               let result = UIImage(data: data) {
+                return result
             }
         } catch {
             return nil
