@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import Photos
+import UIKit
 
 struct Zoom50xView: View {
     @StateObject private var camera = CameraZoomModel()
@@ -176,9 +177,10 @@ final class CameraZoomModel: NSObject, ObservableObject, AVCapturePhotoCaptureDe
     private var device: AVCaptureDevice?
     private let sessionQueue = DispatchQueue(label: "tembed.camera.queue")
 
-    private var burstTargetCount = 3
+    private let burstTargetCount = 3
     private var burstFrames: [UIImage] = []
     private var isCapturingBurst = false
+    private var activeZoomFactor: CGFloat = 1.0
 
     override init() {
         super.init()
@@ -201,7 +203,6 @@ final class CameraZoomModel: NSObject, ObservableObject, AVCapturePhotoCaptureDe
             self.device = cam
             self.session.addInput(input)
             self.session.addOutput(self.photoOutput)
-            self.photoOutput.isHighResolutionCaptureEnabled = true
             self.session.commitConfiguration()
             self.session.startRunning()
         }
@@ -212,6 +213,7 @@ final class CameraZoomModel: NSObject, ObservableObject, AVCapturePhotoCaptureDe
         DispatchQueue.main.async { self.zoom = clamped }
 
         sessionQueue.async {
+            self.activeZoomFactor = clamped
             guard let device = self.device else { return }
             let hwLimit = min(device.activeFormat.videoMaxZoomFactor, clamped)
             do {
@@ -235,25 +237,28 @@ final class CameraZoomModel: NSObject, ObservableObject, AVCapturePhotoCaptureDe
     }
 
     func captureBurst() {
-        guard !isCapturingBurst else { return }
-        isCapturingBurst = true
-        burstFrames.removeAll()
-
         sessionQueue.async {
+            guard !self.isCapturingBurst else { return }
+            self.isCapturingBurst = true
+            self.burstFrames.removeAll()
+
             for _ in 0..<self.burstTargetCount {
                 let settings = AVCapturePhotoSettings()
-                settings.isHighResolutionPhotoEnabled = true
                 self.photoOutput.capturePhoto(with: settings, delegate: self)
             }
         }
     }
 
     func reset() {
-        rawCapturedImage = nil
-        enhancedImage = nil
-        isProcessingAI = false
-        isCapturingBurst = false
-        burstFrames.removeAll()
+        DispatchQueue.main.async {
+            self.rawCapturedImage = nil
+            self.enhancedImage = nil
+            self.isProcessingAI = false
+        }
+        sessionQueue.async {
+            self.isCapturingBurst = false
+            self.burstFrames.removeAll()
+        }
     }
 
     func saveToGallery() {
@@ -262,81 +267,23 @@ final class CameraZoomModel: NSObject, ObservableObject, AVCapturePhotoCaptureDe
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
-        guard error == nil,
-              let data = photo.fileDataRepresentation(),
-              var img = UIImage(data: data) else {
-            finishIfBurstComplete()
-            return
-        }
+        sessionQueue.async {
+            defer { self.finishIfBurstComplete() }
 
-        img = fixOrientation(img)
-
-        if let device = device {
-            let hwLimit = min(device.activeFormat.videoMaxZoomFactor, zoom)
-            if zoom > hwLimit, let cg = img.cgImage {
-                let cropScale = zoom / hwLimit
-                let w = CGFloat(cg.width) / cropScale
-                let h = CGFloat(cg.height) / cropScale
-                let rect = CGRect(
-                    x: (CGFloat(cg.width) - w) / 2.0,
-                    y: (CGFloat(cg.height) - h) / 2.0,
-                    width: w,
-                    height: h
-                )
-                if let cropped = cg.cropping(to: rect) {
-                    img = UIImage(cgImage: cropped)
-                }
+            guard error == nil,
+                  let data = photo.fileDataRepresentation(),
+                  var img = UIImage(data: data) else {
+                return
             }
-        }
 
-        burstFrames.append(img)
-        finishIfBurstComplete()
-    }
+            img = Self.fixOrientation(img)
 
-    private func finishIfBurstComplete() {
-        guard burstFrames.count >= burstTargetCount || !isCapturingBurst else { return }
-        let framesCopy = burstFrames
-        let currentZoom = self.zoom
-        isCapturingBurst = false
-
-        DispatchQueue.main.async {
-            self.rawCapturedImage = framesCopy.first
-            self.isProcessingAI = true
-        }
-
-        Task {
-            let processed = await AIEnhancer.shared.enhance(frames: framesCopy, zoomLevel: currentZoom)
-            await MainActor.run {
-                self.enhancedImage = processed
-                self.isProcessingAI = false
-            }
-        }
-    }
-
-    private func fixOrientation(_ image: UIImage) -> UIImage {
-        if image.imageOrientation == .up { return image }
-        UIGraphicsBeginImageContextWithOptions(image.size, false, image.scale)
-        image.draw(in: CGRect(origin: .zero, size: image.size))
-        let normalized = UIGraphicsGetImageFromCurrentImageContext() ?? image
-        UIGraphicsEndImageContext()
-        return normalized
-    }
-}
-
-struct CameraPreview: UIViewRepresentable {
-    let session: AVCaptureSession
-
-    func makeUIView(context: Context) -> PreviewView {
-        let view = PreviewView()
-        view.videoPreviewLayer.session = session
-        view.videoPreviewLayer.videoGravity = .resizeAspectFill
-        return view
-    }
-
-    func updateUIView(_ uiView: PreviewView, context: Context) {}
-
-    final class PreviewView: UIView {
-        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
-        var videoPreviewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
-    }
-}
+            if let device = self.device {
+                let hwLimit = min(device.activeFormat.videoMaxZoomFactor, self.activeZoomFactor)
+                if self.activeZoomFactor > hwLimit, let cg = img.cgImage {
+                    let cropScale = self.activeZoomFactor / hwLimit
+                    let w = CGFloat(cg.width) / cropScale
+                    let h = CGFloat(cg.height) / cropScale
+                    let rect = CGRect(
+                        x: (CGFloat(cg.width) - w) / 2.0,
+                        y
